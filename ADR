@@ -1,0 +1,660 @@
+#!/usr/bin/env python3
+"""
+Advance-Decline Ratio Backtest (F&O Stock Universe) using Upstox API
+
+✅ What this script does
+1) Automatically downloads Upstox NSE instrument master (NSE.json.gz)
+2) Builds universe = all NSE equities which have NSE_FO derivatives (underlying_type == EQUITY)
+3) For each stock in universe:
+   - previous trading day's CLOSE (daily candles)
+   - price at your historical datetime (intraday candles; default = 1-minute candle CLOSE)
+   - classify:
+        price > prev_close  => ADVANCE
+        price < prev_close  => DECLINE
+        price == prev_close => UNCHANGED
+4) Prints Advance/Decline ratio and saves a detailed CSV.
+
+Requirements:
+    pip install requests
+Python:
+    3.9+ (for zoneinfo)
+
+Notes:
+- "Current price at time" is approximated by the candle CLOSE of the selected intraday interval.
+"""
+
+from __future__ import annotations
+
+import csv
+import gzip
+import json
+import math
+import sys
+import time
+import threading
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Dict, Iterator, List, Optional, Tuple
+from urllib.parse import quote
+
+import requests
+from zoneinfo import ZoneInfo
+
+# =============================================================================
+# =============================== USER CONFIG =================================
+# =============================================================================
+
+ACCESS_TOKEN = ""
+
+# Date/time to evaluate (IST)
+TARGET_DATE = "2026-01-29"  # YYYY-MM-DD
+TARGET_TIME = "10:55"       # HH:MM (24h)
+
+# Candle settings (for "current price at that time")
+INTRADAY_UNIT = "minutes"      # minutes / hours / days
+INTRADAY_INTERVAL = 1          # minutes: 1..300, hours: 1..5, days: 1
+INTRADAY_PRICE_FIELD = "close" # open/high/low/close (we use candle CLOSE by default)
+
+# If price == prev_close, count it as:
+EQUALITY_COUNTS_AS = "UNCHANGED"  # UNCHANGED / ADVANCE / DECLINE
+
+# How many calendar days to look back to find the previous trading day close
+PREV_CLOSE_LOOKBACK_DAYS = 15
+
+# Instrument master (Upstox BOD instruments)
+INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
+
+# Performance / rate limiting
+MAX_WORKERS = 8  # threads (keep modest to avoid throttling)
+RATE_LIMIT_PER_SECOND = 30   # Upstox standard limit is higher; keep safe
+RATE_LIMIT_PER_MINUTE = 450  # Upstox standard limit is 500/min; keep safe
+HTTP_TIMEOUT_SECONDS = 20
+MAX_RETRIES = 4
+RETRY_BACKOFF_SECONDS = 1.2
+
+# Output
+CACHE_DIR = Path("./cache_upstox")
+OUTPUT_CSV = Path("./advance_decline_backtest.csv")
+PRINT_FULL_LISTS = False  # True = print full advances/declines lists
+
+# =============================================================================
+# ============================ END USER CONFIG =================================
+# =============================================================================
+
+IST = ZoneInfo("Asia/Kolkata")
+UPSTOX_BASE_URL = "https://api.upstox.com"
+
+
+# ------------------------------- Rate Limiter --------------------------------
+
+class RateLimiter:
+    """
+    Simple dual-window rate limiter (per-second and per-minute).
+    Shared across threads; call acquire() before every API request.
+    """
+    def __init__(self, per_second: int, per_minute: int) -> None:
+        self.per_second = int(per_second)
+        self.per_minute = int(per_minute)
+        self._lock = threading.Lock()
+        self._sec_window_start = time.monotonic()
+        self._min_window_start = time.monotonic()
+        self._sec_count = 0
+        self._min_count = 0
+
+    def acquire(self) -> None:
+        while True:
+            with self._lock:
+                now = time.monotonic()
+
+                # Reset second window
+                if now - self._sec_window_start >= 1.0:
+                    self._sec_window_start = now
+                    self._sec_count = 0
+
+                # Reset minute window
+                if now - self._min_window_start >= 60.0:
+                    self._min_window_start = now
+                    self._min_count = 0
+
+                if self._sec_count < self.per_second and self._min_count < self.per_minute:
+                    self._sec_count += 1
+                    self._min_count += 1
+                    return
+
+                # Need to wait
+                sleep_sec = 0.05
+                if self._sec_count >= self.per_second:
+                    sleep_sec = max(sleep_sec, 1.0 - (now - self._sec_window_start))
+                if self._min_count >= self.per_minute:
+                    sleep_sec = max(sleep_sec, 60.0 - (now - self._min_window_start))
+
+            time.sleep(min(max(sleep_sec, 0.01), 1.0))
+
+
+# ------------------------------- Upstox Client --------------------------------
+
+class UpstoxClient:
+    def __init__(self, access_token: str, limiter: RateLimiter) -> None:
+        self.access_token = access_token.strip()
+        self.limiter = limiter
+        self._thread_local = threading.local()
+
+    def _session(self) -> requests.Session:
+        s = getattr(self._thread_local, "session", None)
+        if s is None:
+            s = requests.Session()
+            self._thread_local.session = s
+        return s
+
+    def _headers(self) -> Dict[str, str]:
+        return {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {self.access_token}",
+        }
+
+    def get_historical_candles_v3(
+        self,
+        instrument_key: str,
+        unit: str,
+        interval: int,
+        to_date: str,
+        from_date: Optional[str] = None,
+    ) -> List[list]:
+        """
+        Upstox V3 Historical Candle Data:
+        GET /v3/historical-candle/{instrument_key}/{unit}/{interval}/{to_date}/{from_date?}
+        """
+        ik = quote(instrument_key, safe="")
+        if from_date:
+            url = f"{UPSTOX_BASE_URL}/v3/historical-candle/{ik}/{unit}/{interval}/{to_date}/{from_date}"
+        else:
+            url = f"{UPSTOX_BASE_URL}/v3/historical-candle/{ik}/{unit}/{interval}/{to_date}"
+
+        for attempt in range(1, MAX_RETRIES + 1):
+            self.limiter.acquire()
+            try:
+                r = self._session().get(url, headers=self._headers(), timeout=HTTP_TIMEOUT_SECONDS)
+
+                if r.status_code == 200:
+                    payload = r.json()
+                    if payload.get("status") != "success":
+                        raise RuntimeError(f"Upstox API returned non-success: {payload}")
+                    return payload.get("data", {}).get("candles", []) or []
+
+                # 429 = too many requests
+                if r.status_code == 429:
+                    time.sleep(RETRY_BACKOFF_SECONDS * attempt)
+                    continue
+
+                # retry transient 5xx
+                if 500 <= r.status_code < 600:
+                    time.sleep(RETRY_BACKOFF_SECONDS * attempt)
+                    continue
+
+                raise RuntimeError(f"HTTP {r.status_code}: {r.text[:500]}")
+
+            except (requests.Timeout, requests.ConnectionError):
+                if attempt == MAX_RETRIES:
+                    raise
+                time.sleep(RETRY_BACKOFF_SECONDS * attempt)
+
+        return []
+
+
+# ------------------------ Instrument Master (Streaming) ------------------------
+
+def download_if_needed(url: str, dest_path: Path) -> Path:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if dest_path.exists() and dest_path.stat().st_size > 0:
+        return dest_path
+
+    tmp_path = dest_path.with_suffix(dest_path.suffix + ".tmp")
+    with requests.get(url, stream=True, timeout=60) as r:
+        r.raise_for_status()
+        with open(tmp_path, "wb") as f:
+            for chunk in r.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    f.write(chunk)
+    tmp_path.replace(dest_path)
+    return dest_path
+
+
+def iter_instruments_from_gz(path: Path, chunk_size: int = 1024 * 1024) -> Iterator[dict]:
+    """
+    Upstox instrument files are usually a BIG JSON array (often in one line) inside a .json.gz.
+    This iterator yields one JSON object at a time (memory efficient).
+
+    Fallback: if file is JSON-lines (NDJSON), it will try per-line parsing.
+    """
+    # Peek first non-whitespace character
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        peek = f.read(4096)
+        if not peek:
+            return
+        first = next((ch for ch in peek if not ch.isspace()), "")
+        # Reset by reopening (simpler)
+    if first == "[":
+        yield from _iter_json_array_from_gz(path, chunk_size=chunk_size)
+    else:
+        yield from _iter_json_lines_from_gz(path)
+
+
+def _iter_json_lines_from_gz(path: Path) -> Iterator[dict]:
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if not s:
+                continue
+            # Some lines might end with a comma (if it was copied from an array)
+            if s.endswith(","):
+                s = s[:-1]
+            try:
+                yield json.loads(s)
+            except json.JSONDecodeError:
+                continue
+
+
+def _iter_json_array_from_gz(path: Path, chunk_size: int = 1024 * 1024) -> Iterator[dict]:
+    decoder = json.JSONDecoder()
+    buf = ""
+    idx = 0
+    started = False
+    finished = False
+
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        while not finished:
+            if idx >= len(buf) - 1024 and not finished:
+                chunk = f.read(chunk_size)
+                if chunk:
+                    buf += chunk
+                else:
+                    finished = True
+
+            if not started:
+                # Skip whitespace until '['
+                while idx < len(buf) and buf[idx].isspace():
+                    idx += 1
+                if idx < len(buf) and buf[idx] == "[":
+                    started = True
+                    idx += 1
+                else:
+                    if finished:
+                        return
+                    continue
+
+            # Skip whitespace and commas
+            while idx < len(buf) and (buf[idx].isspace() or buf[idx] == ","):
+                idx += 1
+
+            if idx < len(buf) and buf[idx] == "]":
+                return
+
+            try:
+                obj, end = decoder.raw_decode(buf, idx)
+                yield obj
+                idx = end
+            except json.JSONDecodeError:
+                if finished:
+                    return
+                # Need more data
+
+            # Trim buffer to keep memory low
+            if idx > 5_000_000:
+                buf = buf[idx:]
+                idx = 0
+
+
+@dataclass(frozen=True)
+class FNOUniverse:
+    underlying_keys: List[str]
+    key_to_symbol: Dict[str, str]  # instrument_key -> trading_symbol
+
+
+def build_fno_universe(instruments_gz_path: Path) -> FNOUniverse:
+    """
+    Universe = All NSE equities that have NSE_FO derivatives (underlying_type == EQUITY).
+    We extract underlyings from NSE_FO instruments and map equity instrument_key -> trading_symbol.
+    """
+    fno_underlyings: set[str] = set()
+    key_to_symbol: Dict[str, str] = {}
+
+    for inst in iter_instruments_from_gz(instruments_gz_path):
+        seg = inst.get("segment")
+        ikey = inst.get("instrument_key")
+
+        # Map equity instrument_key -> trading_symbol for readable output
+        if seg == "NSE_EQ" and ikey:
+            tsym = inst.get("trading_symbol") or inst.get("short_name") or inst.get("name")
+            if tsym:
+                key_to_symbol[str(ikey)] = str(tsym)
+
+        # Identify F&O stock underlyings
+        if seg == "NSE_FO" and inst.get("underlying_type") == "EQUITY":
+            ukey = inst.get("underlying_key")
+            if ukey:
+                fno_underlyings.add(str(ukey))
+
+    return FNOUniverse(
+        underlying_keys=sorted(fno_underlyings),
+        key_to_symbol=key_to_symbol,
+    )
+
+
+# --------------------------- Candle Utilities ---------------------------------
+
+def parse_candle_dt(ts: str) -> datetime:
+    """
+    Candle timestamp is ISO-8601 with timezone, e.g. "2025-01-12T15:15:00+05:30"
+    """
+    return datetime.fromisoformat(ts)
+
+
+def candle_price(candle: list, field: str) -> Optional[float]:
+    """
+    candle = [timestamp, open, high, low, close, volume, ...]
+    """
+    idx_map = {"open": 1, "high": 2, "low": 3, "close": 4}
+    i = idx_map.get(field.lower())
+    if i is None:
+        return None
+    try:
+        return float(candle[i])
+    except Exception:
+        return None
+
+
+def get_previous_close(
+    client: UpstoxClient,
+    instrument_key: str,
+    target_d: date,
+) -> Tuple[Optional[date], Optional[float]]:
+    """
+    Previous trading day's close (latest daily candle strictly before target_d).
+    """
+    from_d = target_d - timedelta(days=PREV_CLOSE_LOOKBACK_DAYS)
+    candles = client.get_historical_candles_v3(
+        instrument_key=instrument_key,
+        unit="days",
+        interval=1,
+        to_date=target_d.isoformat(),
+        from_date=from_d.isoformat(),
+    )
+
+    prev_date: Optional[date] = None
+    prev_close: Optional[float] = None
+
+    for c in candles:
+        try:
+            c_dt = parse_candle_dt(c[0]).date()
+        except Exception:
+            continue
+        c_close = candle_price(c, "close")
+        if c_close is None:
+            continue
+
+        if c_dt < target_d and (prev_date is None or c_dt > prev_date):
+            prev_date = c_dt
+            prev_close = c_close
+
+    return prev_date, prev_close
+
+
+def get_price_at_time(
+    client: UpstoxClient,
+    instrument_key: str,
+    target_dt: datetime,
+) -> Tuple[Optional[datetime], Optional[float]]:
+    """
+    Fetch intraday candles for target date, then pick the candle with the greatest timestamp <= target_dt.
+    """
+    d = target_dt.date().isoformat()
+    candles = client.get_historical_candles_v3(
+        instrument_key=instrument_key,
+        unit=INTRADAY_UNIT,
+        interval=INTRADAY_INTERVAL,
+        to_date=d,
+        from_date=d,
+    )
+
+    best_dt: Optional[datetime] = None
+    best_price: Optional[float] = None
+
+    for c in candles:
+        try:
+            c_dt = parse_candle_dt(c[0])
+        except Exception:
+            continue
+        p = candle_price(c, INTRADAY_PRICE_FIELD)
+        if p is None:
+            continue
+
+        if c_dt <= target_dt and (best_dt is None or c_dt > best_dt):
+            best_dt = c_dt
+            best_price = p
+
+    return best_dt, best_price
+
+
+# ----------------------------- Backtest Logic ---------------------------------
+
+@dataclass
+class StockResult:
+    instrument_key: str
+    symbol: str
+    prev_close_date: Optional[str]
+    prev_close: Optional[float]
+    price_candle_time: Optional[str]
+    price: Optional[float]
+    direction: str  # ADVANCE / DECLINE / UNCHANGED / MISSING
+    diff: Optional[float]
+    pct_change: Optional[float]
+    error: Optional[str] = None
+
+
+def classify_direction(price: float, prev_close: float) -> str:
+    if price > prev_close:
+        return "ADVANCE"
+    if price < prev_close:
+        return "DECLINE"
+    # equal
+    if EQUALITY_COUNTS_AS.upper() in {"ADVANCE", "DECLINE"}:
+        return EQUALITY_COUNTS_AS.upper()
+    return "UNCHANGED"
+
+
+def evaluate_one(
+    client: UpstoxClient,
+    universe: FNOUniverse,
+    instrument_key: str,
+    target_dt: datetime,
+) -> StockResult:
+    symbol = universe.key_to_symbol.get(instrument_key, instrument_key)
+
+    try:
+        prev_d, prev_close = get_previous_close(client, instrument_key, target_dt.date())
+        candle_dt, price = get_price_at_time(client, instrument_key, target_dt)
+
+        if prev_close is None or price is None:
+            return StockResult(
+                instrument_key=instrument_key,
+                symbol=symbol,
+                prev_close_date=prev_d.isoformat() if prev_d else None,
+                prev_close=prev_close,
+                price_candle_time=candle_dt.isoformat() if candle_dt else None,
+                price=price,
+                direction="MISSING",
+                diff=None,
+                pct_change=None,
+                error=None,
+            )
+
+        diff = price - prev_close
+        pct = (diff / prev_close) * 100.0 if prev_close != 0 else math.nan
+        direction = classify_direction(price, prev_close)
+
+        return StockResult(
+            instrument_key=instrument_key,
+            symbol=symbol,
+            prev_close_date=prev_d.isoformat() if prev_d else None,
+            prev_close=prev_close,
+            price_candle_time=candle_dt.isoformat() if candle_dt else None,
+            price=price,
+            direction=direction,
+            diff=diff,
+            pct_change=pct,
+            error=None,
+        )
+
+    except Exception as e:
+        return StockResult(
+            instrument_key=instrument_key,
+            symbol=symbol,
+            prev_close_date=None,
+            prev_close=None,
+            price_candle_time=None,
+            price=None,
+            direction="MISSING",
+            diff=None,
+            pct_change=None,
+            error=str(e),
+        )
+
+
+def compute_advance_decline(results: List[StockResult]) -> Dict[str, object]:
+    advances = [r for r in results if r.direction == "ADVANCE"]
+    declines = [r for r in results if r.direction == "DECLINE"]
+    unchanged = [r for r in results if r.direction == "UNCHANGED"]
+    missing = [r for r in results if r.direction == "MISSING"]
+
+    adv = len(advances)
+    dec = len(declines)
+    ratio = (adv / dec) if dec > 0 else math.inf
+
+    return {
+        "advances": advances,
+        "declines": declines,
+        "unchanged": unchanged,
+        "missing": missing,
+        "advances_count": adv,
+        "declines_count": dec,
+        "unchanged_count": len(unchanged),
+        "missing_count": len(missing),
+        "advance_decline_ratio": ratio,
+    }
+
+
+def write_csv(path: Path, results: List[StockResult]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow([
+            "symbol",
+            "instrument_key",
+            "prev_close_date",
+            "prev_close",
+            "price_candle_time",
+            "price",
+            "direction",
+            "diff",
+            "pct_change",
+            "error",
+        ])
+        for r in results:
+            w.writerow([
+                r.symbol,
+                r.instrument_key,
+                r.prev_close_date or "",
+                f"{r.prev_close:.4f}" if isinstance(r.prev_close, (int, float)) else "",
+                r.price_candle_time or "",
+                f"{r.price:.4f}" if isinstance(r.price, (int, float)) else "",
+                r.direction,
+                f"{r.diff:.4f}" if isinstance(r.diff, (int, float)) else "",
+                f"{r.pct_change:.4f}" if isinstance(r.pct_change, (int, float)) else "",
+                r.error or "",
+            ])
+
+
+def main() -> None:
+    if not ACCESS_TOKEN or "PASTE_" in ACCESS_TOKEN:
+        print("ERROR: Please paste your Upstox ACCESS_TOKEN in the USER CONFIG section.", file=sys.stderr)
+        sys.exit(1)
+
+    # Parse target datetime (IST)
+    try:
+        target_dt = datetime.fromisoformat(f"{TARGET_DATE}T{TARGET_TIME}:00").replace(tzinfo=IST)
+    except ValueError:
+        print("ERROR: TARGET_DATE must be YYYY-MM-DD and TARGET_TIME must be HH:MM (24h).", file=sys.stderr)
+        sys.exit(1)
+
+    # Download instruments and build universe
+    instruments_path = CACHE_DIR / "NSE.json.gz"
+    print("Downloading/Loading instrument master...")
+    download_if_needed(INSTRUMENTS_URL, instruments_path)
+
+    print("Building F&O (stock) universe from instrument master...")
+    universe = build_fno_universe(instruments_path)
+    print(f"Found {len(universe.underlying_keys)} F&O stock underlyings.")
+
+    # Init API client + limiter
+    limiter = RateLimiter(RATE_LIMIT_PER_SECOND, RATE_LIMIT_PER_MINUTE)
+    client = UpstoxClient(ACCESS_TOKEN, limiter)
+
+    # Evaluate all symbols (multithreaded)
+    results: List[StockResult] = []
+    lock = threading.Lock()
+
+    def worker(ikey: str) -> None:
+        r = evaluate_one(client, universe, ikey, target_dt)
+        with lock:
+            results.append(r)
+
+    print(f"Fetching candles and computing A/D for {target_dt.isoformat()} ...")
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+        futures = [ex.submit(worker, ikey) for ikey in universe.underlying_keys]
+        done = 0
+        for fut in as_completed(futures):
+            done += 1
+            if done % 25 == 0 or done == len(futures):
+                print(f"Progress: {done}/{len(futures)}")
+            fut.result()  # raise exceptions
+
+    # Compute summary
+    summary = compute_advance_decline(results)
+
+    adv = summary["advances_count"]
+    dec = summary["declines_count"]
+    unch = summary["unchanged_count"]
+    miss = summary["missing_count"]
+    ratio = summary["advance_decline_ratio"]
+
+    print("\n================== RESULT ==================")
+    print(f"Datetime: {target_dt.isoformat()}")
+    print(f"Universe size: {len(results)}")
+    print(f"Advances: {adv}")
+    print(f"Declines: {dec}")
+    print(f"Unchanged: {unch}")
+    print(f"Missing/Skipped: {miss}")
+    print(f"Advance/Decline Ratio (Adv/Dec): {ratio if math.isfinite(ratio) else 'INF'}")
+
+    # Print lists
+    advances_syms = [r.symbol for r in summary["advances"]]
+    declines_syms = [r.symbol for r in summary["declines"]]
+
+    if PRINT_FULL_LISTS:
+        print("\nADVANCES:", ", ".join(advances_syms) if advances_syms else "-")
+        print("DECLINES:", ", ".join(declines_syms) if declines_syms else "-")
+    else:
+        print("\nADVANCES (sample):", ", ".join(advances_syms[:20]) if advances_syms else "-")
+        print("DECLINES (sample):", ", ".join(declines_syms[:20]) if declines_syms else "-")
+        print("(Set PRINT_FULL_LISTS=True to print full lists.)")
+
+    # Write CSV
+    write_csv(OUTPUT_CSV, sorted(results, key=lambda x: x.symbol))
+    print(f"\nSaved detailed results to: {OUTPUT_CSV.resolve()}")
+
+
+if __name__ == "__main__":
+    main()
